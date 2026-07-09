@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""
+Vestaboard message sender.
+
+Usage: ./vesta [-v|--verbose] [--mode auto|local|cloud] Your message here
+
+Modes:
+  auto   Try Local API first, fall back to cloud on failure (default if unset)
+  local  Only the Local API — fail if it doesn't work
+  cloud  Only the Read/Write cloud API — fail if it doesn't work
+
+Config file: ~/.vesta.cfg (INI)
+  [vestaboard]
+  mode           = auto
+  local_api_key  = ...
+  cloud_api_key  = ...
+  host           = 192.168.42.30
+  port           = 7000
+
+Env vars override config file:
+  VESTABOARD_MODE, VESTABOARD_LOCAL_API_KEY, VESTABOARD_CLOUD_API_KEY,
+  VESTABOARD_HOST, VESTABOARD_PORT
+"""
+
+import configparser
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import requests
+
+CONFIG_PATH = Path.home() / '.vesta.cfg'
+LOCAL_TIMEOUT_S = 3
+CLOUD_TIMEOUT_S = 10
+
+CHAR_MAP = {
+    'A': 1, 'B': 2, 'C': 3, 'D': 4, 'E': 5, 'F': 6, 'G': 7, 'H': 8, 'I': 9, 'J': 10,
+    'K': 11, 'L': 12, 'M': 13, 'N': 14, 'O': 15, 'P': 16, 'Q': 17, 'R': 18, 'S': 19,
+    'T': 20, 'U': 21, 'V': 22, 'W': 23, 'X': 24, 'Y': 25, 'Z': 26,
+    '1': 27, '2': 28, '3': 29, '4': 30, '5': 31, '6': 32, '7': 33, '8': 34, '9': 35, '0': 36,
+    '!': 37, '@': 38, '#': 39, '$': 40, '(': 41, ')': 42, '-': 44, '+': 46, '&': 47,
+    '=': 48, ';': 49, ':': 50, "'": 52, '"': 53, '%': 54, ',': 55, '.': 56, '/': 59,
+    '?': 60, ' ': 0
+}
+ROWS = 3
+COLS = 15
+
+
+def load_config():
+    cfg = configparser.ConfigParser()
+    if CONFIG_PATH.exists():
+        cfg.read(CONFIG_PATH)
+    section = cfg['vestaboard'] if cfg.has_section('vestaboard') else {}
+    return {
+        'mode': os.getenv('VESTABOARD_MODE') or section.get('mode', 'auto'),
+        'local_api_key': os.getenv('VESTABOARD_LOCAL_API_KEY') or section.get('local_api_key', ''),
+        'cloud_api_key': os.getenv('VESTABOARD_CLOUD_API_KEY') or section.get('cloud_api_key', ''),
+        'host': os.getenv('VESTABOARD_HOST') or section.get('host', '192.168.42.30'),
+        'port': os.getenv('VESTABOARD_PORT') or section.get('port', '7000'),
+    }
+
+
+CFG = load_config()
+
+
+def text_to_codes(text):
+    return [CHAR_MAP.get(c, 0) for c in text.upper()]
+
+
+def create_board(message):
+    board = [[0 for _ in range(COLS)] for _ in range(ROWS)]
+    words = message.split()
+    lines = []
+    current_line = []
+    current_length = 0
+
+    for word in words:
+        word_length = len(word)
+        space_length = 1 if current_line else 0
+        if current_length + space_length + word_length <= COLS:
+            if current_line:
+                current_line.append(' ')
+                current_length += 1
+            current_line.append(word)
+            current_length += word_length
+        else:
+            if current_line:
+                lines.append(''.join(current_line))
+            current_line = [word]
+            current_length = word_length
+
+    if current_line:
+        lines.append(''.join(current_line))
+    lines = lines[:ROWS]
+
+    start_row = (ROWS - len(lines)) // 2
+    for i, line in enumerate(lines):
+        codes = text_to_codes(line)
+        start_col = (COLS - len(codes)) // 2
+        for j, code in enumerate(codes):
+            if start_col + j < COLS:
+                board[start_row + i][start_col + j] = code
+    return board
+
+
+def _redact(key):
+    if not key:
+        return '<empty>'
+    return '<redacted>'
+
+
+def _log_request(url, headers, board, verbose, key_header_name):
+    if not verbose:
+        return
+    redacted = dict(headers)
+    redacted[key_header_name] = _redact(redacted.get(key_header_name, ''))
+    print(f"POST {url}", file=sys.stderr)
+    print(f"Headers: {json.dumps(redacted, indent=2)}", file=sys.stderr)
+    print(f"Body ({ROWS}x{COLS} board):", file=sys.stderr)
+    for row in board:
+        print(f"  {row}", file=sys.stderr)
+
+
+def _log_response(response, verbose):
+    if not (verbose or not response.ok):
+        return
+    print(f"Response: {response.status_code} {response.reason}", file=sys.stderr)
+    print(f"Response headers: {json.dumps(dict(response.headers), indent=2)}", file=sys.stderr)
+    print(f"Response body: {response.text}", file=sys.stderr)
+
+
+def send_local(board, verbose):
+    key = CFG['local_api_key']
+    if not key:
+        return False, "local_api_key not configured"
+    url = f"http://{CFG['host']}:{CFG['port']}/local-api/message"
+    headers = {'X-Vestaboard-Local-Api-Key': key, 'Content-Type': 'application/json'}
+    _log_request(url, headers, board, verbose, 'X-Vestaboard-Local-Api-Key')
+    try:
+        r = requests.post(url, headers=headers, json=board, timeout=LOCAL_TIMEOUT_S)
+    except requests.exceptions.RequestException as e:
+        return False, f"request failed: {e}"
+    _log_response(r, verbose)
+    if not r.ok:
+        return False, f"HTTP {r.status_code}: {r.text[:140]}"
+    # Observed false-positive: 2xx + text/plain "Local API is not enabled" when
+    # the subsystem is off. An empty 2xx body IS success — that's what the
+    # device returns on an accepted /local-api/message.
+    if 'Local API is not enabled' in r.text:
+        return False, "device reports Local API is not enabled"
+    return True, ''
+
+
+def send_cloud(board, verbose):
+    key = CFG['cloud_api_key']
+    if not key:
+        return False, "cloud_api_key not configured"
+    url = 'https://cloud.vestaboard.com/'
+    headers = {'X-Vestaboard-Token': key, 'Content-Type': 'application/json'}
+    payload = {'characters': board}
+    _log_request(url, headers, board, verbose, 'X-Vestaboard-Token')
+    try:
+        r = requests.post(url, headers=headers, json=payload, timeout=CLOUD_TIMEOUT_S)
+    except requests.exceptions.RequestException as e:
+        return False, f"request failed: {e}"
+    _log_response(r, verbose)
+    if not r.ok:
+        return False, f"HTTP {r.status_code}: {r.text[:140]}"
+    try:
+        body = r.json()
+    except ValueError:
+        return False, f"non-JSON response: {r.text[:140]}"
+    status = body.get('status')
+    if status not in ('success', 'ok'):
+        return False, f"cloud returned status={status!r}: {r.text[:140]}"
+    return True, ''
+
+
+def enable_local_api():
+    """One-time: exchange the emailed enablement token (currently stored in
+    local_api_key) for the real apiKey, and write it back to the config file
+    preserving comments and permissions."""
+    token = CFG['local_api_key']
+    if not token:
+        print(f"Error: local_api_key is empty in {CONFIG_PATH}; put the emailed "
+              f"enablement token there first.", file=sys.stderr)
+        sys.exit(1)
+
+    url = f"http://{CFG['host']}:{CFG['port']}/local-api/enablement"
+    headers = {
+        'X-Vestaboard-Local-Api-Enablement-Token': token,
+        'Content-Type': 'application/json',
+    }
+    print(f"POST {url}")
+    try:
+        r = requests.post(url, headers=headers, timeout=LOCAL_TIMEOUT_S)
+    except requests.exceptions.RequestException as e:
+        print(f"Error: request failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if not r.ok:
+        print(f"Error: enablement failed. HTTP {r.status_code} {r.reason}", file=sys.stderr)
+        print(f"Body: {r.text}", file=sys.stderr)
+        if r.status_code == 403:
+            print("  (403 typically means the token is wrong or already consumed. "
+                  "Enablement tokens are one-time; if you ran this before, request a new one.)",
+                  file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        body = r.json()
+    except ValueError:
+        print(f"Error: expected JSON response, got: {r.text}", file=sys.stderr)
+        sys.exit(1)
+
+    api_key = body.get('apiKey')
+    if not api_key:
+        print(f"Error: no 'apiKey' in response: {body}", file=sys.stderr)
+        sys.exit(1)
+
+    content = CONFIG_PATH.read_text()
+    new_content, n = re.subn(
+        r'^(\s*local_api_key\s*=\s*).*$',
+        lambda m: m.group(1) + api_key,
+        content,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if n == 0:
+        print("Error: couldn't find a local_api_key line to update in config.", file=sys.stderr)
+        sys.exit(1)
+
+    tmp = CONFIG_PATH.with_suffix('.cfg.tmp')
+    tmp.write_text(new_content)
+    tmp.chmod(0o600)
+    tmp.replace(CONFIG_PATH)
+
+    msg = body.get('message', '(no message field)')
+    print(f"✓ Local API enabled ({msg}). apiKey written to {CONFIG_PATH}.")
+
+
+def send_message(message, mode, verbose):
+    if mode not in ('auto', 'local', 'cloud'):
+        print(f"Error: invalid mode '{mode}' (expected auto|local|cloud)", file=sys.stderr)
+        sys.exit(2)
+
+    board = create_board(message)
+
+    if mode == 'local':
+        ok, reason = send_local(board, verbose)
+        path = 'local'
+    elif mode == 'cloud':
+        ok, reason = send_cloud(board, verbose)
+        path = 'cloud'
+    else:  # auto
+        ok, reason = send_local(board, verbose)
+        path = 'local'
+        if not ok:
+            print(f"Local failed ({reason}); falling back to cloud", file=sys.stderr)
+            ok, reason = send_cloud(board, verbose)
+            path = 'cloud'
+
+    if not ok:
+        print(f"Send failed via {path}: {reason}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"✓ Message sent via {path}: '{message}'")
+
+
+USAGE = """Usage:
+  ./vesta [OPTIONS] Your message here
+  ./vesta --enable                        One-time: exchange the emailed
+                                          enablement token (currently in
+                                          ~/.vesta.cfg local_api_key) for the
+                                          real Local API key, and save it.
+  ./vesta -h | --help                     Show this help and exit.
+
+Options:
+  -v, --verbose                           Print request/response details.
+  --mode auto|local|cloud                 Override the mode in ~/.vesta.cfg.
+                                            auto   Try Local, fall back to cloud.
+                                            local  Local API only.
+                                            cloud  Read/Write cloud API only.
+
+Config file: ~/.vesta.cfg (INI, section [vestaboard])
+  Keys: mode, local_api_key, cloud_api_key, host, port
+  Env vars override the file:
+    VESTABOARD_MODE, VESTABOARD_LOCAL_API_KEY, VESTABOARD_CLOUD_API_KEY,
+    VESTABOARD_HOST, VESTABOARD_PORT
+
+Cloud API rate limit: at most 1 message per 15 seconds.
+Board geometry is compile-time (ROWS x COLS at top of script): currently {rows}x{cols}.
+""".format(rows=ROWS, cols=COLS)
+
+
+def main():
+    args = sys.argv[1:]
+    verbose = False
+    mode = None
+    do_enable = False
+    remaining = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-h', '--help'):
+            print(USAGE)
+            return
+        elif a in ('-v', '--verbose'):
+            verbose = True
+        elif a == '--enable':
+            do_enable = True
+        elif a == '--mode':
+            i += 1
+            if i >= len(args):
+                print("Error: --mode requires a value (auto|local|cloud)", file=sys.stderr)
+                sys.exit(2)
+            mode = args[i]
+        elif a.startswith('--mode='):
+            mode = a.split('=', 1)[1]
+        else:
+            remaining.append(a)
+        i += 1
+
+    if do_enable:
+        enable_local_api()
+        return
+
+    if mode is None:
+        mode = CFG['mode']
+
+    if not remaining:
+        print(USAGE, file=sys.stderr)
+        sys.exit(1)
+
+    send_message(' '.join(remaining), mode=mode, verbose=verbose)
+
+
+if __name__ == '__main__':
+    main()

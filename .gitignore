@@ -1,0 +1,11 @@
+# Local Claude Code settings (machine-specific)
+.claude/
+
+# Vesta config holds API keys — never commit it
+.vesta.cfg
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
